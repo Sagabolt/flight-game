@@ -1,0 +1,522 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Langit Nusantara — Sky Courier</title>
+<style>
+html,body{margin:0;height:100%;background:#0b1026;overflow:hidden;font-family:Georgia,serif}
+#wrap{position:fixed;inset:0;display:flex;align-items:center;justify-content:center;background:radial-gradient(1200px 700px at 50% 30%,#1d2b5c,#0b1026)}
+canvas{box-shadow:0 24px 80px #000c;border-radius:10px;max-width:100vw;max-height:100vh}
+</style></head><body><div id="wrap"><canvas id="c" width="1280" height="720"></canvas></div>
+<script>
+"use strict";
+/* Langit Nusantara — Sky Courier. An original island-hopping flight game.
+   Pilot a little mail plane over a volcanic archipelago: thread golden rings,
+   pick up cargo crates, land gently on island strips to deliver, mind fuel
+   and the shifting wind, and spend your earnings on a better plane. */
+const cv=document.getElementById('c'),x=cv.getContext('2d');
+const W=1280,H=720,TAU=Math.PI*2;
+const clamp=(v,a,b)=>v<a?a:v>b?b:v,lerp=(a,b,t)=>a+(b-a)*t;
+const rnd=(a,b)=>a+Math.random()*(b-a);
+let seed=20261220;const srand=()=>{seed=(seed*1103515245+12345)&0x7fffffff;return seed/0x7fffffff};
+const srnd=(a,b)=>a+srand()*(b-a);
+
+/* ---------- audio: tiny synth, no assets ---------- */
+let AC=null,muted=false,engineOsc=null,engineGain=null,windGain=null;
+function audio(){if(AC)return;try{AC=new(window.AudioContext||window.webkitAudioContext)();
+ engineOsc=AC.createOscillator();engineGain=AC.createGain();
+ engineOsc.type='sawtooth';engineOsc.frequency.value=60;engineGain.gain.value=0;
+ const f=AC.createBiquadFilter();f.type='lowpass';f.frequency.value=420;
+ engineOsc.connect(f).connect(engineGain).connect(AC.destination);engineOsc.start();
+ const nb=AC.createBuffer(1,AC.sampleRate*2,AC.sampleRate),d=nb.getChannelData(0);
+ for(let i=0;i<d.length;i++)d[i]=Math.random()*2-1;
+ const ns=AC.createBufferSource();ns.buffer=nb;ns.loop=true;
+ const nf=AC.createBiquadFilter();nf.type='bandpass';nf.frequency.value=900;nf.Q.value=.6;
+ windGain=AC.createGain();windGain.gain.value=0;
+ ns.connect(nf).connect(windGain).connect(AC.destination);ns.start();}catch(e){}}
+function beep(fr,dur,type,vol,slide){if(!AC||muted)return;const o=AC.createOscillator(),g=AC.createGain();
+ o.type=type||'sine';o.frequency.value=fr;if(slide)o.frequency.exponentialRampToValueAtTime(slide,AC.currentTime+dur);
+ g.gain.setValueAtTime(vol||.12,AC.currentTime);g.gain.exponentialRampToValueAtTime(.001,AC.currentTime+dur);
+ o.connect(g).connect(AC.destination);o.start();o.stop(AC.currentTime+dur);}
+const sfx={ring:()=>{beep(880,.25,'sine',.14,1320);setTimeout(()=>beep(1320,.3,'sine',.1,1760),70)},
+ pickup:()=>beep(520,.18,'triangle',.14,780),deliver:()=>{[660,880,1100].forEach((f,i)=>setTimeout(()=>beep(f,.3,'triangle',.13),i*90))},
+ crash:()=>beep(160,.7,'sawtooth',.2,40),click:()=>beep(700,.06,'square',.05),coin:()=>beep(1560,.15,'square',.06,2090),
+ warn:()=>beep(440,.2,'square',.08,440),
+ contract:()=>{[523,659,784].forEach((f,i)=>setTimeout(()=>beep(f,.22,'triangle',.12),i*80))},
+ fanfare:()=>{[523,659,784,1046,784,1046].forEach((f,i)=>setTimeout(()=>beep(f,.34,'triangle',.14),i*110))},
+ grade:()=>{[784,988,1175].forEach((f,i)=>setTimeout(()=>beep(f,.4,'sine',.13),i*130))}};
+
+/* ---------- world ---------- */
+const WORLD=26000,SEA=612;
+const ISLANDS=[];
+(function(){let px=200;const names=['Awal','Ternate','Banda','Rote','Flores','Alor','Seram','Halmahera','Yapen','Biak','Aru','Kai'];
+ for(let i=0;i<12;i++){const w=srnd(520,980),peak=srnd(90,240);
+  ISLANDS.push({x:px,w,peak,name:names[i],strip:px+w*0.5,volc:srand()<.55,palms:Math.floor(srnd(4,11))});
+  px+=w+srnd(900,1500);} })();
+function groundAt(wx){let g=SEA;for(const is of ISLANDS){if(wx>is.x&&wx<is.x+is.w){
+ const t=(wx-is.x)/is.w,h=Math.sin(t*Math.PI)**1.4*is.peak;
+ const flat=Math.abs(wx-is.strip)<150?Math.sin((is.strip-is.x)/is.w*Math.PI)**1.4*is.peak:h;
+ g=Math.min(g,SEA-Math.max(0,Math.abs(wx-is.strip)<150?flat:h));}}return g;}
+const CLOUDS=[];for(let i=0;i<90;i++)CLOUDS.push({x:srnd(0,WORLD),y:srnd(40,330),s:srnd(.5,1.7),p:srnd(.25,.6)});
+const BIRDS=[];for(let i=0;i<26;i++)BIRDS.push({x:srnd(0,WORLD),y:srnd(120,380),ph:srnd(0,TAU),sp:srnd(18,40)});
+
+/* ---------- state ---------- */
+const SAVE_KEY='langit-nusantara-v1';
+let save={coins:0,best:0,up:{engine:0,tank:0,wing:0},deliveries:0,rings:0};
+try{const s=JSON.parse(localStorage.getItem(SAVE_KEY));if(s&&s.up)save=s;}catch(e){}
+function persist(){try{localStorage.setItem(SAVE_KEY,JSON.stringify(save));}catch(e){}}
+const UPGRADES=[
+ {id:'engine',name:'Engine',desc:'+thrust & top speed',cost:[0,120,300,650]},
+ {id:'tank',name:'Fuel Tank',desc:'+45% fuel each level',cost:[0,100,260,560]},
+ {id:'wing',name:'Wings',desc:'gentler stall, tighter turn',cost:[0,110,280,600]}];
+let mode='title'; // title | fly | shop | help | over | win
+let plane,mission,rings,crates,particles,floaters,cam,wind,dayT,score,msg,msgT,shake,flightTime,sortie,debrief,warnT=0,paused=false;
+function maxFuel(){return 100*(1+.45*save.up.tank);}
+function newFlight(){
+ plane={x:ISLANDS[0].strip,y:groundAt(ISLANDS[0].strip)-16,vx:0,vy:0,ang:0,throttle:0,fuel:maxFuel(),
+  cargo:0,hull:100,landed:true,prop:0};
+ cam={x:0,y:0};wind=rnd(-14,14);dayT=.32;score=0;flightTime=0;shake=0;msg='';msgT=0;
+ particles=[];floaters=[];
+ rings=[];for(let i=0;i<26;i++)rings.push({x:900+i*950+rnd(-160,160),y:rnd(150,430),r:44,got:false,ph:rnd(0,TAU)});
+ crates=[];for(let i=1;i<ISLANDS.length;i++)crates.push({x:ISLANDS[i].strip+rnd(-90,90),taken:false,bob:rnd(0,TAU)});
+ sortie={t:0,rings:0,crates:0,dist:0,landings:0,fuel0:plane.fuel,hull0:100,lastX:plane.x};
+ mission=nextMission(0);mode='fly';sfx.contract();
+ say(mission.label+': deliver to '+mission.name+' — throttle W, pitch ↑ ↓');}
+const CONTRACTS=[
+ {id:'standard',label:'📦 Standard contract',mult:1,need:1,desc:'Deliver cargo, no clock.'},
+ {id:'urgent',label:'⏱ Urgent contract',mult:1.8,need:1,desc:'Beat the clock for a bonus.'},
+ {id:'heavy',label:'🏋 Heavy contract',mult:1.6,need:2,desc:'Land with 2+ crates aboard.'},
+ {id:'rings',label:'⭕ Ring-run contract',mult:1.5,need:1,desc:'Thread 3 rings, then deliver.'},
+ {id:'longhaul',label:'🧭 Long-haul contract',mult:2.2,need:1,desc:'Far island, big pay.'}];
+function nextMission(fromIdx){const tier=Math.min(4,Math.floor(save.deliveries/3));
+ const c=CONTRACTS[Math.floor(Math.random()*(tier+1))];
+ let i;do{i=1+Math.floor(Math.random()*(ISLANDS.length-1));}while(i===fromIdx);
+ if(c.id==='longhaul'){let best=i;for(let j=1;j<ISLANDS.length;j++)
+   if(j!==fromIdx&&Math.abs(j-fromIdx)>Math.abs(best-fromIdx))best=j;i=best;}
+ const dist=Math.abs(ISLANDS[i].strip-ISLANDS[fromIdx].strip);
+ return{idx:i,name:ISLANDS[i].name,x:ISLANDS[i].strip,kind:c.id,label:c.label,desc:c.desc,
+  need:c.need,ringsNeed:c.id==='rings'?3:0,ringsGot:0,
+  timeLeft:c.id==='urgent'?Math.round(dist/95)+25:0,
+  pay:Math.round((90+Math.abs(i-fromIdx)*45)*c.mult)};}
+function say(t){msg=t;msgT=4.5;}
+function floater(wx,wy,text,col){floaters.push({wx,wy,text,col:col||'#ffe9a3',t:0});}
+
+/* ---------- input ---------- */
+const keys={};let mouse={x:0,y:0,down:false};
+addEventListener('keydown',e=>{keys[e.code]=true;audio();
+ if(['ArrowUp','ArrowDown','Space'].includes(e.code))e.preventDefault();
+ if(e.code==='KeyM'){muted=!muted;say(muted?'Sound off':'Sound on');}
+ if(e.code==='KeyP'&&mode==='fly'){paused=!paused;say(paused?'Paused — P to resume':'Resumed');}
+ if(mode==='title'&&(e.code==='Enter'||e.code==='Space'))newFlight();
+ else if(mode==='fly'&&e.code==='KeyB'&&plane.landed){mode='shop';sfx.click();}
+ else if(mode==='shop'&&e.code==='KeyB'){mode='fly';}
+ else if(e.code==='KeyH'){mode=mode==='help'?'title':'help';}
+ else if(mode==='debrief'&&e.code==='Enter'){mode='fly';sfx.contract();
+   say(mission.label+': deliver to '+mission.name+' ('+mission.pay+'/crate)');}
+ else if((mode==='over'||mode==='win')&&e.code==='Enter')newFlight();
+ if(mode==='shop'){const n={'Digit1':0,'Digit2':1,'Digit3':2}[e.code];if(n!==undefined)buy(n);}
+});
+addEventListener('keyup',e=>keys[e.code]=false);
+cv.addEventListener('pointermove',e=>{const r=cv.getBoundingClientRect();
+ mouse.x=(e.clientX-r.left)*W/r.width;mouse.y=(e.clientY-r.top)*H/r.height;});
+cv.addEventListener('pointerdown',e=>{audio();mouse.down=true;
+ if(mode==='title')newFlight();else if(mode==='debrief')mode='fly';else if(mode==='over'||mode==='win')newFlight();});
+addEventListener('pointerup',()=>mouse.down=false);
+function buy(i){const u=UPGRADES[i],lv=save.up[u.id];
+ if(lv>=3){say(u.name+' maxed');return;}
+ const c=u.cost[lv+1];if(save.coins<c){say('Need '+c+' coins');sfx.warn();return;}
+ save.coins-=c;save.up[u.id]++;persist();sfx.coin();say(u.name+' level '+(lv+1)+'!');}
+
+/* ---------- simulation ---------- */
+function step(dt){
+ if(mode!=='fly'||paused)return;
+ flightTime+=dt;dayT=(dayT+dt/240)%1;
+ if(sortie){sortie.t+=dt;sortie.dist+=Math.abs(plane.x-sortie.lastX);sortie.lastX=plane.x;}
+ if(mission&&mission.timeLeft>0){mission.timeLeft-=dt;
+   if(mission.timeLeft<=0){mission.timeLeft=0;mission.pay=Math.round(mission.pay*.55);
+     say('⏱ Urgent bonus lost — pay cut to '+mission.pay+'/crate');sfx.warn();}}
+ warnT-=dt;
+ if(plane.fuel<18&&!plane.landed&&warnT<=0){warnT=2.2;sfx.warn();}
+ wind=clamp(wind+rnd(-6,6)*dt,-30,30);
+ const p=plane;
+ if(keys.KeyW||keys.ShiftLeft)p.throttle=clamp(p.throttle+dt*.7,0,1);
+ if(keys.KeyS)p.throttle=clamp(p.throttle-dt*.9,0,1);
+ const pitchIn=(keys.ArrowUp||keys.KeyK?-1:0)+(keys.ArrowDown||keys.KeyJ?1:0);
+ const speed=Math.hypot(p.vx,p.vy);
+ if(p.landed){
+   if(p.throttle>.55&&p.fuel>0){p.landed=false;p.vy=-95;p.vx=150;p.y-=26;p.airT=0;say('Airborne!');}
+   else{p.vx=lerp(p.vx,0,dt*4);p.ang=lerp(p.ang,0,dt*5);
+     p.fuel=clamp(p.fuel+dt*9,0,maxFuel());p.hull=clamp(p.hull+dt*6,0,100);}
+ }else{
+   const thrust=p.fuel>0?p.throttle*(150+55*save.up.engine):0;
+   if(p.fuel>0)p.fuel=clamp(p.fuel-p.throttle*dt*2.6,0,maxFuel());
+   p.ang+=pitchIn*dt*(1.5+.25*save.up.wing)*clamp(speed/160,.35,1.15);
+   p.ang=clamp(p.ang,-1.15,1.15);
+   const lift=clamp(speed/(150-18*save.up.wing),0,1.25);
+   p.vx+=Math.cos(p.ang)*thrust*dt;p.vy+=Math.sin(p.ang)*thrust*dt;
+   p.vy+=(1-lift)*190*dt;                       // stall sink
+   p.vx+=wind*dt*.55;
+   const drag=Math.exp(-dt*.32);p.vx*=drag;p.vy*=Math.exp(-dt*.18);
+   if(keys.Space){p.vx*=Math.exp(-dt*1.6);p.vy*=Math.exp(-dt*1.6);} // air brake
+   p.x+=p.vx*dt;p.y+=p.vy*dt;p.prop+=dt*(6+p.throttle*46);
+   if(p.throttle>.08&&Math.random()<.7)particles.push({x:p.x-Math.cos(p.ang)*26,y:p.y-Math.sin(p.ang)*26,
+     vx:-p.vx*.25+rnd(-8,8),vy:rnd(-8,14),t:0,life:rnd(.4,1),r:rnd(2,5),col:'255,255,255'});
+   // rings
+   for(const r of rings){if(!r.got&&Math.hypot(p.x-r.x,p.y-r.y)<r.r){
+     r.got=true;save.rings++;if(sortie)sortie.rings++;if(mission)mission.ringsGot++;const pts=50;score+=pts;save.coins+=12;
+     floater(r.x,r.y-56,'+50  ring!','#ffd75e');sfx.ring();burst(r.x,r.y,'#ffd75e',16);}}
+   // crates: fly low over an island strip to scoop one up
+   for(const c of crates){if(!c.taken&&p.cargo<3&&Math.abs(p.x-c.x)<46&&Math.abs(p.y-(groundAt(c.x)-26))<52){
+     c.taken=true;p.cargo++;if(sortie)sortie.crates++;floater(c.x,groundAt(c.x)-90,'cargo +1','#b8f0c8');sfx.pickup();}}
+   // ground contact
+   p.airT=(p.airT||0)+dt;
+   const g=groundAt(p.x);
+   if(p.airT>.7&&p.y+14>=g&&p.vy>-40){
+     const onStrip=ISLANDS.some(is=>Math.abs(p.x-is.strip)<150);
+     const gentle=p.vy<95&&Math.abs(p.ang)<.42;
+     if(onStrip&&gentle){p.landed=true;p.y=g-14;p.vy=0;p.throttle=Math.min(p.throttle,.2);land();}
+     else if(g>=SEA-2){crash('You ditched in the sea.');}
+     else if(p.vy>150||Math.abs(p.ang)>.8){crash('Hard impact on the hillside.');}
+     else{p.y=g-14;p.vy=-p.vy*.3;p.vx*=.6;p.hull-=14;shake=8;sfx.crash();say('Rough bounce! Hull '+Math.round(p.hull)+'%');
+       if(p.hull<=0)crash('The little plane gave up.');}
+   }
+   if(p.y<46){p.y=46;p.vy=Math.max(p.vy,0);}
+   p.x=clamp(p.x,40,WORLD-40);
+   if(p.fuel<=0&&!p.landed&&Math.random()<dt*.5)say('Out of fuel — glide to a strip!');
+ }
+ cam.x=clamp(lerp(cam.x,p.x-W*.42,dt*3),0,WORLD-W);
+ cam.y=clamp(lerp(cam.y,p.y-H*.52,dt*2.4),-160,60);
+ shake=Math.max(0,shake-dt*26);msgT=Math.max(0,msgT-dt);
+ for(const pt of particles){pt.t+=dt;pt.x+=pt.vx*dt;pt.y+=pt.vy*dt;}
+ particles=particles.filter(pt=>pt.t<pt.life);
+ for(const f of floaters)f.t+=dt;floaters=floaters.filter(f=>f.t<1.6);
+ for(const b of BIRDS){b.x+=b.sp*dt;b.ph+=dt*7;if(b.x>WORLD)b.x=0;}
+ if(engineGain)engineGain.gain.value=muted||mode!=='fly'?0:.012+p.throttle*.05;
+ if(engineOsc)engineOsc.frequency.value=52+p.throttle*88;
+ if(windGain)windGain.gain.value=muted||mode!=='fly'?0:clamp(Math.hypot(p.vx,p.vy)/9000,0,.05);
+}
+function burst(wx,wy,col,n){for(let i=0;i<n;i++){const a=rnd(0,TAU),s=rnd(40,190);
+ particles.push({x:wx,y:wy,vx:Math.cos(a)*s,vy:Math.sin(a)*s,t:0,life:rnd(.4,.9),r:rnd(2,4.5),col:hexRgb(col)});}}
+function hexRgb(h){const n=parseInt(h.slice(1),16);return (n>>16)+','+((n>>8)&255)+','+(n&255);}
+function land(){
+ const p=plane,island=ISLANDS.reduce((a,b)=>Math.abs(b.strip-p.x)<Math.abs(a.strip-p.x)?b:a);
+ if(sortie)sortie.landings++;
+ const atDest=Math.abs(island.strip-mission.x)<10;
+ if(atDest&&p.cargo>0&&p.cargo<mission.need){
+   say('🏋 Heavy contract needs '+mission.need+' crates — you have '+p.cargo+'. Go fetch more!');sfx.warn();
+ }else if(atDest&&p.cargo>0&&mission.ringsGot<mission.ringsNeed){
+   say('⭕ Ring-run: thread '+(mission.ringsNeed-mission.ringsGot)+' more ring(s), then land again.');sfx.warn();
+ }else if(atDest&&p.cargo>0){
+   const cratesDelivered=p.cargo,pay=mission.pay*p.cargo;
+   const timeBonus=mission.kind==='urgent'&&mission.timeLeft>0?Math.round(mission.timeLeft*4):0;
+   const ringBonus=sortie?sortie.rings*15:0;
+   const total=pay+timeBonus+ringBonus;
+   save.coins+=total;score+=total*2;save.deliveries+=p.cargo;
+   floater(p.x,p.y-80,'Delivered! +'+total+' coins','#ffe9a3');sfx.fanfare();burst(p.x,p.y-30,'#7ee2a0',34);
+   const hullLost=Math.max(0,Math.round((sortie?sortie.hull0:100)-p.hull));
+   const grade=hullLost===0&&sortie&&sortie.t<150?'S':hullLost<15?'A':hullLost<40?'B':'C';
+   debrief={island:island.name,label:mission.label,crates:cratesDelivered,pay,timeBonus,ringBonus,total,
+     t:sortie?sortie.t:0,rings:sortie?sortie.rings:0,dist:sortie?Math.round(sortie.dist/50):0,
+     fuel:Math.round(Math.max(0,(sortie?sortie.fuel0:maxFuel())-p.fuel)),hullLost,grade};
+   p.cargo=0;mission=nextMission(mission.idx);
+   sortie={t:0,rings:0,crates:0,dist:0,landings:0,fuel0:maxFuel(),hull0:100,lastX:p.x};
+   mode='debrief';setTimeout(()=>sfx.grade(),350);
+ }else say('Landed at '+island.name+'. Refuelling… B = hangar shop');
+ persist();
+ if(save.deliveries>=12&&(mode==='fly'||mode==='debrief')){mode='win';save.best=Math.max(save.best,score);persist();}
+}
+function crash(why){mode='over';shake=16;sfx.crash();save.best=Math.max(save.best,score);persist();
+ burst(plane.x,plane.y,'#ff9a5e',40);plane.crashWhy=why;
+ if(engineGain)engineGain.gain.value=0;}
+
+/* ---------- drawing ---------- */
+function skyColors(){const t=dayT; // 0 dawn .25 noon .5 dusk .75 night
+ const stops=[[0,'#f7b267','#f4845f'],[.25,'#7ec8e3','#dff6ff'],[.5,'#f2a65a','#c65d7b'],[.75,'#131a3a','#2b3a6b'],[1,'#f7b267','#f4845f']];
+ for(let i=0;i<stops.length-1;i++){if(t>=stops[i][0]&&t<=stops[i+1][0]){
+   const k=(t-stops[i][0])/(stops[i+1][0]-stops[i][0]);
+   return[mix(stops[i][1],stops[i+1][1],k),mix(stops[i][2],stops[i+1][2],k)];}}
+ return['#7ec8e3','#dff6ff'];}
+function mix(a,b,k){const A=parseInt(a.slice(1),16),B=parseInt(b.slice(1),16);
+ const r=Math.round(lerp(A>>16,B>>16,k)),g=Math.round(lerp((A>>8)&255,(B>>8)&255,k)),bl=Math.round(lerp(A&255,B&255,k));
+ return 'rgb('+r+','+g+','+bl+')';}
+function draw(){
+ const[skyTop,skyBot]=skyColors();
+ const g=x.createLinearGradient(0,0,0,H);g.addColorStop(0,skyTop);g.addColorStop(1,skyBot);
+ x.fillStyle=g;x.fillRect(0,0,W,H);
+ // sun / moon
+ const sunA=dayT*TAU-Math.PI/2,sx=W*.5+Math.cos(sunA)*W*.42,sy=H*.62+Math.sin(sunA)*H*.5;
+ x.fillStyle=dayT>.62&&dayT<.92?'#f4f1de':'#fff3b0';
+ x.beginPath();x.arc(sx,sy,34,0,TAU);x.fill();
+ x.fillStyle='rgba(255,243,176,.25)';x.beginPath();x.arc(sx,sy,58,0,TAU);x.fill();
+ const night=clamp((dayT-.58)/.14,0,1)*clamp((.98-dayT)/.1,0,1);
+ if(night>0){x.fillStyle='rgba(255,255,255,'+(.85*night)+')';
+   for(let i=0;i<130;i++){const sx2=(i*197.3)%W,sy2=(i*89.7)%360;
+     x.globalAlpha=night*(.4+.6*Math.abs(Math.sin(flightTime*1.7+i)));x.fillRect(sx2,sy2,2,2);}x.globalAlpha=1;}
+ const cx=cam?cam.x:0,cy=cam?cam.y:0;
+ x.save();x.translate(rnd(-shake,shake),rnd(-shake,shake));
+ // far volcano silhouettes (parallax)
+ x.fillStyle='rgba(43,58,107,.35)';
+ for(let i=0;i<9;i++){const vx=((i*3400-cx*.25)%(W+900)+W+900)%(W+900)-450;
+   x.beginPath();x.moveTo(vx,SEA-cy);x.lineTo(vx+260,SEA-cy-230-(i%3)*60);x.lineTo(vx+520,SEA-cy);x.fill();}
+ // clouds
+ x.fillStyle='rgba(255,255,255,.82)';
+ for(const c of CLOUDS){const px=c.x-cx*c.p;if(px<-260||px>W+260)continue;const py=c.y-cy*.5;
+   x.beginPath();x.ellipse(px,py,64*c.s,20*c.s,0,0,TAU);x.ellipse(px+38*c.s,py+6,44*c.s,15*c.s,0,0,TAU);
+   x.ellipse(px-42*c.s,py+8,40*c.s,13*c.s,0,0,TAU);x.fill();}
+ // sea
+ const sg=x.createLinearGradient(0,SEA-cy,0,H);sg.addColorStop(0,'#2a9d8f');sg.addColorStop(1,'#14505e');
+ x.fillStyle=sg;x.fillRect(0,SEA-cy,W,H-SEA+cy);
+ x.strokeStyle='rgba(255,255,255,.35)';x.lineWidth=2;
+ for(let i=0;i<26;i++){const wx=((i*173-cx+flightTime*22)%(W+160)+W+160)%(W+160)-80;
+   x.beginPath();x.moveTo(wx,SEA-cy+16+(i%5)*17);x.lineTo(wx+34,SEA-cy+16+(i%5)*17);x.stroke();}
+ // islands
+ for(const is of ISLANDS){const ix=is.x-cx;if(ix+is.w<-80||ix>W+80)continue;
+   x.beginPath();x.moveTo(ix,SEA-cy+4);
+   for(let s=0;s<=24;s++){const wx=is.x+is.w*s/24;x.lineTo(wx-cx,groundAt(wx)-cy);}
+   x.lineTo(ix+is.w,SEA-cy+4);x.closePath();
+   const ig=x.createLinearGradient(0,SEA-is.peak-cy,0,SEA-cy);
+   ig.addColorStop(0,is.volc?'#8a6d5c':'#5da85f');ig.addColorStop(.55,'#3e7d4e');ig.addColorStop(1,'#e9d8a6');
+   x.fillStyle=ig;x.fill();
+   if(is.volc){const topY=groundAt(is.x+is.w/2)-cy;
+     x.fillStyle='rgba(255,255,255,.55)';
+     for(let s=0;s<3;s++){x.beginPath();x.ellipse(ix+is.w/2+Math.sin(flightTime*.7+s)*9,topY-16-s*17,13+s*7,7+s*3,0,0,TAU);x.fill();}}
+   // palms
+   x.strokeStyle='#2d5a35';x.lineWidth=3;
+   for(let i=0;i<is.palms;i++){const px2=is.x+is.w*(.12+.76*i/Math.max(1,is.palms-1))-cx;
+     if(Math.abs(px2+cx-is.strip)<170)continue;const py2=groundAt(px2+cx)-cy;
+     x.beginPath();x.moveTo(px2,py2);x.quadraticCurveTo(px2+7,py2-26,px2+13,py2-40);x.stroke();
+     for(let f=0;f<5;f++){const a=-.4-f*.5;x.beginPath();x.moveTo(px2+13,py2-40);
+       x.quadraticCurveTo(px2+13+Math.cos(a)*24,py2-40+Math.sin(a)*16-6,px2+13+Math.cos(a)*36,py2-40+Math.sin(a)*22+8);x.stroke();}}
+   // strip
+   const stx=is.strip-cx,sty=groundAt(is.strip)-cy;
+   x.fillStyle='#6b5849';x.fillRect(stx-150,sty-3,300,9);
+   x.fillStyle='#fff';for(let d=-140;d<150;d+=36)x.fillRect(stx+d,sty,18,3);
+   x.fillStyle='#e63946';x.fillRect(stx-152,sty-26,5,26);x.fillRect(stx+147,sty-26,5,26);
+   for(let d=-150;d<=150;d+=30){const on=Math.floor(flightTime*2+d/30)%2===0;
+     x.fillStyle=on?'#ffd75e':'rgba(255,215,94,.25)';
+     x.beginPath();x.arc(stx+d,sty+7,3,0,TAU);x.fill();}
+   // village houses + lighthouse
+   for(let hh=0;hh<4;hh++){const hx=stx-230+hh*46+(is.palms%3)*9;if(Math.abs(hx-stx)<165)continue;
+     const hy=groundAt(hx+cx)-cy;x.fillStyle='#f4ead5';x.fillRect(hx-11,hy-16,22,16);
+     x.fillStyle='#b54434';x.beginPath();x.moveTo(hx-14,hy-16);x.lineTo(hx,hy-27);x.lineTo(hx+14,hy-16);x.fill();
+     x.fillStyle=night>.3?'#ffe9a3':'#7a6a55';x.fillRect(hx-3,hy-11,6,7);}
+   const lx=stx+196,ly=groundAt(lx+cx)-cy;
+   x.fillStyle='#f4f1de';x.fillRect(lx-6,ly-52,12,52);x.fillStyle='#c1272d';
+   x.fillRect(lx-6,ly-42,12,9);x.fillRect(lx-6,ly-24,12,9);x.fillRect(lx-8,ly-60,16,9);
+   if(night>.15){const ba=flightTime*.9;x.fillStyle='rgba(255,233,163,'+(.16*night)+')';
+     x.beginPath();x.moveTo(lx,ly-56);x.lineTo(lx+Math.cos(ba)*230,ly-56+Math.sin(ba)*70);
+     x.lineTo(lx+Math.cos(ba+.16)*230,ly-56+Math.sin(ba+.16)*70);x.fill();}
+   x.fillStyle='rgba(255,255,255,.92)';x.font='bold 17px Georgia';x.textAlign='center';
+   x.fillText(is.name,stx,sty+30);
+   if(mission&&Math.abs(is.strip-mission.x)<10){ // destination beacon
+     const pu=.5+.5*Math.sin(flightTime*4);
+     x.fillStyle='rgba(255,215,94,'+(.25+.4*pu)+')';
+     x.beginPath();x.moveTo(stx-16,sty-6);x.lineTo(stx+16,sty-6);x.lineTo(stx,sty-120-30*pu);x.fill();
+     x.fillStyle='#ffd75e';x.font='bold 22px Georgia';x.fillText('▼ DELIVER',stx,sty-132-30*pu);}
+ }
+ // crates
+ for(const c of crates){if(c.taken)continue;const px=c.x-cx;if(px<-60||px>W+60)continue;
+   const py=groundAt(c.x)-16-cy+Math.sin(flightTime*2.4+c.bob)*3;
+   x.fillStyle='#b07d4f';x.fillRect(px-15,py-15,30,30);
+   x.strokeStyle='#7c5327';x.lineWidth=3;x.strokeRect(px-15,py-15,30,30);
+   x.beginPath();x.moveTo(px-15,py-15);x.lineTo(px+15,py+15);x.moveTo(px+15,py-15);x.lineTo(px-15,py+15);x.stroke();}
+ // rings
+ for(const r of rings){if(r.got)continue;const px=r.x-cx,py=r.y-cy;if(px<-90||px>W+90)continue;
+   const pu=1+.06*Math.sin(flightTime*3+r.ph);
+   x.strokeStyle='#ffd75e';x.lineWidth=7;x.shadowColor='#ffb703';x.shadowBlur=16;
+   x.beginPath();x.arc(px,py,r.r*pu,0,TAU);x.stroke();x.shadowBlur=0;
+   x.strokeStyle='rgba(255,255,255,.75)';x.lineWidth=2;
+   x.beginPath();x.arc(px,py,(r.r-7)*pu,0,TAU);x.stroke();}
+ // birds
+ x.strokeStyle='rgba(20,30,60,.8)';x.lineWidth=2.4;
+ for(const b of BIRDS){const px=b.x-cx*.85,py=b.y-cy*.6;if(px<-40||px>W+40)continue;
+   const f=Math.sin(b.ph)*7;x.beginPath();
+   x.moveTo(px-11,py-f);x.quadraticCurveTo(px,py+3,px,py);
+   x.quadraticCurveTo(px,py+3,px+11,py-f);x.stroke();}
+ // particles
+ for(const pt of particles){x.fillStyle='rgba('+pt.col+','+(1-pt.t/pt.life)*.75+')';
+   x.beginPath();x.arc(pt.x-cx,pt.y-cy,pt.r,0,TAU);x.fill();}
+ if(plane){const gy=groundAt(plane.x)-cy,sh=clamp(1-(gy-(plane.y-cy))/420,.12,.5);
+   x.fillStyle='rgba(10,25,40,'+sh+')';x.beginPath();
+   x.ellipse(plane.x-cx+18,gy+4,36*sh*2,6,0,0,TAU);x.fill();
+   drawPlane(plane.x-cx,plane.y-cy);}
+ // floaters
+ x.textAlign='center';x.font='bold 24px Georgia';
+ for(const f of floaters){x.globalAlpha=1-f.t/1.6;x.fillStyle=f.col;
+   x.fillText(f.text,f.wx-cx,f.wy-cy-f.t*44);}x.globalAlpha=1;
+ x.restore();
+ const vg=x.createRadialGradient(W/2,H/2,H*.42,W/2,H/2,H*.95);
+ vg.addColorStop(0,'rgba(0,0,0,0)');vg.addColorStop(1,'rgba(4,6,20,.38)');
+ x.fillStyle=vg;x.fillRect(0,0,W,H);
+ if(mode==='fly'||mode==='shop'||mode==='debrief')drawHud();
+ if(mode==='title')drawTitle();
+ if(mode==='help')drawHelp();
+ if(paused&&mode==='fly'){x.fillStyle='rgba(8,13,36,.55)';x.fillRect(0,0,W,H);x.textAlign='center';x.fillStyle='#ffd75e';x.font='bold 54px Georgia';x.fillText('Paused',W/2,H/2);x.fillStyle='#fff';x.font='22px Georgia';x.fillText('Press P to resume',W/2,H/2+44);}
+ if(mode==='shop')drawShop();
+ if(mode==='debrief')drawDebrief();
+ if(mode==='over')drawEnd(false);
+ if(mode==='win')drawEnd(true);
+}
+function drawPlane(px,py){const p=plane;x.save();x.translate(px,py);x.rotate(p.ang);
+ x.fillStyle='#c1272d';x.beginPath();x.ellipse(0,0,34,11,0,0,TAU);x.fill();       // fuselage
+ x.fillStyle='#f4f1de';x.beginPath();x.ellipse(4,-3,24,7,0,0,TAU);x.fill();      // stripe
+ x.fillStyle='#457b9d';x.beginPath();x.ellipse(10,-10,11,7,-.25,0,TAU);x.fill(); // canopy
+ x.fillStyle='#e63946';x.beginPath();x.moveTo(-6,-4);x.lineTo(12,-30);x.lineTo(22,-30);x.lineTo(12,-4);x.fill(); // wing
+ x.beginPath();x.moveTo(-30,-4);x.lineTo(-42,-20);x.lineTo(-34,-20);x.lineTo(-24,-4);x.fill(); // tail
+ x.fillStyle='#ffd75e';x.fillRect(-14,2,20,7);                                    // cargo pod
+ x.strokeStyle='rgba(30,30,30,.85)';x.lineWidth=4;                                // prop
+ const pa=Math.sin(p.prop)*20;x.beginPath();x.moveTo(36,-pa);x.lineTo(36,pa);x.stroke();
+ x.fillStyle='#222';x.beginPath();x.arc(-12,13,6,0,TAU);x.arc(18,13,6,0,TAU);x.fill(); // wheels
+ x.restore();
+ if(p.cargo>0){x.fillStyle='#ffe9a3';x.font='bold 15px Georgia';x.textAlign='center';
+   x.fillText('📦×'+p.cargo,px,py-42);}}
+function bar(x0,y0,w,frac,col,label){x.fillStyle='rgba(10,16,40,.55)';roundRect(x0-4,y0-16,w+8,34,8);x.fill();
+ x.fillStyle='rgba(255,255,255,.22)';x.fillRect(x0,y0,w,10);
+ x.fillStyle=col;x.fillRect(x0,y0,w*clamp(frac,0,1),10);
+ x.fillStyle='#fff';x.font='bold 13px Georgia';x.textAlign='left';x.fillText(label,x0,y0-4);}
+function roundRect(a,b,w,h,r){x.beginPath();x.moveTo(a+r,b);x.arcTo(a+w,b,a+w,b+h,r);
+ x.arcTo(a+w,b+h,a,b+h,r);x.arcTo(a,b+h,a,b,r);x.arcTo(a,b,a+w,b,r);x.closePath();}
+function gauge(cx,cy,r,frac,label,val,col){x.fillStyle='rgba(8,12,30,.82)';x.beginPath();x.arc(cx,cy,r,0,TAU);x.fill();
+ x.strokeStyle='rgba(255,215,94,.75)';x.lineWidth=2;x.stroke();
+ for(let i=0;i<=10;i++){const a=Math.PI*.75+i/10*Math.PI*1.5;
+   x.strokeStyle=i>8?'#e63946':'rgba(255,255,255,.7)';x.lineWidth=i%5?1:2;x.beginPath();
+   x.moveTo(cx+Math.cos(a)*(r-7),cy+Math.sin(a)*(r-7));x.lineTo(cx+Math.cos(a)*(r-2),cy+Math.sin(a)*(r-2));x.stroke();}
+ const a=Math.PI*.75+clamp(frac,0,1)*Math.PI*1.5;
+ x.strokeStyle=col;x.lineWidth=3;x.beginPath();x.moveTo(cx,cy);x.lineTo(cx+Math.cos(a)*(r-10),cy+Math.sin(a)*(r-10));x.stroke();
+ x.fillStyle='#ffd75e';x.beginPath();x.arc(cx,cy,4,0,TAU);x.fill();
+ x.fillStyle='#fff';x.font='bold 11px Georgia';x.textAlign='center';x.fillText(label,cx,cy+r-14);
+ x.font='bold 13px Georgia';x.fillText(val,cx,cy+18);}
+function drawCockpit(){const p=plane,cy=H-118;
+ x.fillStyle='rgba(6,9,24,.72)';roundRect(W/2-252,cy-58,504,116,16);x.fill();
+ x.strokeStyle='rgba(255,215,94,.45)';x.lineWidth=2;roundRect(W/2-252,cy-58,504,116,16);x.stroke();
+ const alt=Math.max(0,(SEA-p.y)/3),spd=Math.hypot(p.vx,p.vy)*.36;
+ const hdg=((Math.round(Math.atan2(p.vx,-p.vy)*180/Math.PI)+360)%360);
+ gauge(W/2-192,cy,46,alt/600,'ALT m',Math.round(alt),'#90e0ef');
+ gauge(W/2-96,cy,46,spd/320,'SPD km/h',Math.round(spd),'#7ee2a0');
+ // artificial horizon
+ x.save();x.beginPath();x.arc(W/2,cy,46,0,TAU);x.clip();
+ x.translate(W/2,cy);x.rotate(-p.ang);
+ x.fillStyle='#3a86c8';x.fillRect(-60,-60,120,60);x.fillStyle='#7a4a21';x.fillRect(-60,0,120,60);
+ x.strokeStyle='#fff';x.lineWidth=2;x.beginPath();x.moveTo(-60,0);x.lineTo(60,0);x.stroke();x.restore();
+ x.strokeStyle='rgba(255,215,94,.75)';x.lineWidth=2;x.beginPath();x.arc(W/2,cy,46,0,TAU);x.stroke();
+ x.strokeStyle='#ffd75e';x.lineWidth=3;x.beginPath();x.moveTo(W/2-22,cy);x.lineTo(W/2-7,cy);x.lineTo(W/2,cy+7);x.lineTo(W/2+7,cy);x.lineTo(W/2+22,cy);x.stroke();
+ x.fillStyle='#fff';x.font='bold 11px Georgia';x.textAlign='center';x.fillText('ATTITUDE',W/2,cy+32);
+ gauge(W/2+96,cy,46,hdg/360,'HDG °',String(hdg).padStart(3,'0'),'#ffd75e');
+ gauge(W/2+192,cy,46,p.throttle,'THR %',Math.round(p.throttle*100),'#ffb703');
+ // warning lights
+ const warn=[['FUEL',p.fuel<22],['STALL',!p.landed&&spd<55],['HULL',p.hull<35]];
+ warn.forEach((w,i)=>{const lx=W/2-70+i*70,ly=cy-70;
+   x.fillStyle=w[1]?(Math.floor(performance.now()/300)%2?'#e63946':'#7a1020'):'rgba(255,255,255,.14)';
+   roundRect(lx-30,ly-11,60,22,6);x.fill();x.fillStyle='#fff';x.font='bold 12px Georgia';x.textAlign='center';x.fillText(w[0],lx,ly+4);});}
+function drawHud(){const p=plane;drawCockpit();
+ bar(24,44,210,p.fuel/maxFuel(),p.fuel<22?'#e63946':'#ffb703','FUEL '+Math.round(p.fuel));
+ bar(24,92,210,p.throttle,'#7ee2a0','THROTTLE '+Math.round(p.throttle*100)+'%');
+ bar(24,140,210,p.hull/100,p.hull<35?'#e63946':'#90e0ef','HULL '+Math.round(p.hull)+'%');
+ x.fillStyle='rgba(10,16,40,.55)';roundRect(W-316,20,292,118,10);x.fill();
+ x.fillStyle='#fff';x.font='bold 19px Georgia';x.textAlign='right';
+ x.fillText('Score '+score+'   🪙 '+save.coins,W-40,50);
+ x.font='16px Georgia';
+ x.fillText(mission.label.replace(' contract','')+' → '+mission.name+'  ('+mission.pay+'/crate)',W-40,78);
+ if(mission.timeLeft>0){x.fillStyle=mission.timeLeft<20?'#ff8fa3':'#ffe9a3';
+   x.fillText('⏱ '+Math.ceil(mission.timeLeft)+'s left for the urgent bonus',W-40,152);x.fillStyle='#fff';}
+ if(mission.ringsNeed)x.fillText('⭕ Rings '+mission.ringsGot+'/'+mission.ringsNeed,W-40,152);
+ if(mission.need>1)x.fillText('🏋 Needs '+mission.need+' crates aboard',W-40,152);
+ x.fillText('Cargo 📦×'+p.cargo+'   Deliveries '+save.deliveries+'/12',W-40,102);
+ const dir=wind>3?'→':wind<-3?'←':'·';
+ const hdg=((Math.round(Math.atan2(p.vx,-p.vy)*180/Math.PI)+360)%360);
+ x.fillText('ALT '+Math.max(0,Math.round((SEA-p.y)/3))+'m  SPD '+Math.round(Math.hypot(p.vx,p.vy)*.36)+
+   'km/h  HDG '+String(hdg).padStart(3,'0')+'°  Wind '+dir+Math.abs(Math.round(wind)),W-40,126);
+ // minimap
+ x.fillStyle='rgba(10,16,40,.5)';roundRect(24,H-64,W-48,40,10);x.fill();
+ for(const is of ISLANDS){const mx=34+(W-68)*is.strip/WORLD;
+   x.fillStyle=Math.abs(is.strip-mission.x)<10?'#ffd75e':'#7ee2a0';
+   x.beginPath();x.arc(mx,H-44,Math.abs(is.strip-mission.x)<10?6:4,0,TAU);x.fill();}
+ const pmx=34+(W-68)*p.x/WORLD;x.fillStyle='#fff';
+ x.beginPath();x.moveTo(pmx,H-58);x.lineTo(pmx-7,H-36);x.lineTo(pmx+7,H-36);x.fill();
+ if(msgT>0){x.globalAlpha=clamp(msgT,0,1);x.fillStyle='rgba(10,16,40,.65)';
+   roundRect(W/2-330,26,660,44,12);x.fill();x.fillStyle='#ffe9a3';
+   x.font='bold 21px Georgia';x.textAlign='center';x.fillText(msg,W/2,55);x.globalAlpha=1;}
+ x.fillStyle='rgba(255,255,255,.85)';x.font='14px Georgia';x.textAlign='left';
+ x.fillText('W/S throttle · ↑↓ pitch · SPACE brake · B hangar (landed) · P pause · M sound · H help',24,H-76);}
+function panel(w,h){x.fillStyle='rgba(8,13,36,.78)';roundRect(W/2-w/2,H/2-h/2,w,h,18);x.fill();
+ x.strokeStyle='rgba(255,215,94,.6)';x.lineWidth=2;roundRect(W/2-w/2,H/2-h/2,w,h,18);x.stroke();}
+function drawTitle(){panel(780,470);x.textAlign='center';
+ x.fillStyle='#ffd75e';x.font='bold 64px Georgia';x.fillText('Langit Nusantara',W/2,H/2-150);
+ x.fillStyle='#fff';x.font='italic 26px Georgia';x.fillText('— Sky Courier —',W/2,H/2-106);
+ x.font='20px Georgia';x.fillStyle='#dfe9ff';
+ const lines=['Fly the mail plane across a volcanic archipelago.','Thread golden rings, scoop up cargo crates, and land',
+  'gently on the glowing strip to deliver. Mind your fuel,','ride the wind, and upgrade your plane in the hangar.',
+  '','W/S throttle · ↑ ↓ pitch · SPACE air brake','Land slow & level · B = hangar shop · M = sound',
+  '','Contracts escalate: urgent, heavy, ring-run, long-haul.','Deliver 12 crates to win the season.'];
+ lines.forEach((l,i)=>x.fillText(l,W/2,H/2-52+i*30));
+ x.fillStyle='#7ee2a0';x.font='bold 26px Georgia';
+ x.fillText('Press ENTER or click to take off',W/2,H/2+196);
+ x.fillStyle='#ffe9a3';x.font='17px Georgia';
+ x.fillText('Best score '+save.best+' · 🪙 '+save.coins+' · deliveries '+save.deliveries+' · rings '+save.rings,W/2,H/2+226);}
+function drawHelp(){panel(760,440);x.textAlign='center';x.fillStyle='#ffd75e';
+ x.font='bold 40px Georgia';x.fillText('How to fly',W/2,H/2-160);
+ x.fillStyle='#fff';x.font='20px Georgia';
+ ['Throttle up with W until you lift off the strip.','Pitch with ↑ (climb) and ↓ (dive) — too slow and you stall.',
+  'Golden rings: +50 score, +12 coins.','Fly low over a crate to load it (max 3).',
+  'Land gently on the ▼ DELIVER strip to get paid.','Any strip refuels and repairs you for free.',
+  'Press B while landed for the hangar: engine, tank, wings.','SPACE is the air brake for short strips.',
+  'Sea and steep hillsides end the flight.'].forEach((l,i)=>x.fillText(l,W/2,H/2-96+i*34));
+ x.fillStyle='#7ee2a0';x.font='bold 22px Georgia';x.fillText('H to go back',W/2,H/2+190);}
+function drawShop(){panel(720,430);x.textAlign='center';x.fillStyle='#ffd75e';
+ x.font='bold 42px Georgia';x.fillText('Hangar',W/2,H/2-150);
+ x.fillStyle='#fff';x.font='20px Georgia';x.fillText('🪙 '+save.coins+' coins — press 1, 2 or 3 to buy, B to leave',W/2,H/2-106);
+ UPGRADES.forEach((u,i)=>{const lv=save.up[u.id],y0=H/2-40+i*86;
+   x.fillStyle='rgba(255,255,255,.08)';roundRect(W/2-300,y0-34,600,72,12);x.fill();
+   x.textAlign='left';x.fillStyle='#fff';x.font='bold 24px Georgia';
+   x.fillText((i+1)+'. '+u.name+'  '+'●'.repeat(lv)+'○'.repeat(3-lv),W/2-278,y0);
+   x.font='17px Georgia';x.fillStyle='#cfe3ff';x.fillText(u.desc,W/2-278,y0+26);
+   x.textAlign='right';x.fillStyle=lv>=3?'#7ee2a0':'#ffe9a3';x.font='bold 22px Georgia';
+   x.fillText(lv>=3?'MAX':u.cost[lv+1]+' 🪙',W/2+278,y0+8);});
+ if(msgT>0){x.textAlign='center';x.fillStyle='#ffe9a3';x.font='bold 20px Georgia';x.fillText(msg,W/2,H/2+196);}}
+function drawDebrief(){const d=debrief;if(!d)return;panel(680,470);x.textAlign='center';
+ x.fillStyle='#ffd75e';x.font='bold 42px Georgia';x.fillText('✈ Sortie Debrief',W/2,H/2-178);
+ x.fillStyle='#fff';x.font='21px Georgia';
+ x.fillText(d.label+' — delivered to '+d.island,W/2,H/2-136);
+ x.fillStyle=d.grade==='S'?'#ffd75e':d.grade==='A'?'#7ee2a0':'#fff';
+ x.font='bold 92px Georgia';x.fillText(d.grade,W/2-210,H/2-6);
+ x.fillStyle='#dfe9ff';x.font='19px Georgia';x.textAlign='left';
+ const rows=[['Crates delivered',d.crates],['Contract pay','🪙 '+d.pay],
+   ['Urgent time bonus','🪙 '+d.timeBonus],['Ring bonus','🪙 '+d.ringBonus],
+   ['TOTAL EARNED','🪙 '+d.total],['Sortie time',Math.floor(d.t/60)+'m '+Math.floor(d.t%60)+'s'],
+   ['Distance flown',d.dist+' km'],['Rings threaded',d.rings],
+   ['Fuel burned',d.fuel],['Hull damage',d.hullLost+'%']];
+ rows.forEach((r,i)=>{const y0=H/2-100+i*28;
+   x.fillStyle=i===4?'#ffe9a3':'#dfe9ff';x.font=(i===4?'bold ':'')+'19px Georgia';
+   x.fillText(r[0],W/2-90,y0);x.textAlign='right';x.fillText(r[1],W/2+250,y0);x.textAlign='left';});
+ x.textAlign='center';x.fillStyle='#7ee2a0';x.font='bold 24px Georgia';
+ x.fillText('ENTER — accept next contract',W/2,H/2+196);
+ x.fillStyle='#ffe9a3';x.font='17px Georgia';
+ x.fillText('Next: '+mission.label+' → '+mission.name+' ('+mission.pay+'/crate) · '+mission.desc,W/2,H/2+226);}
+function drawEnd(won){panel(700,380);x.textAlign='center';
+ x.fillStyle=won?'#7ee2a0':'#ff9a5e';x.font='bold 52px Georgia';
+ x.fillText(won?'Season Complete! 🏆':'Flight Over',W/2,H/2-110);
+ x.fillStyle='#fff';x.font='22px Georgia';
+ x.fillText(won?'Twelve crates delivered across the archipelago.':(plane.crashWhy||''),W/2,H/2-58);
+ x.font='20px Georgia';x.fillStyle='#dfe9ff';
+ x.fillText('Score '+score+'   ·   Best '+save.best,W/2,H/2-6);
+ x.fillText('Deliveries '+save.deliveries+'   ·   Rings '+save.rings+'   ·   🪙 '+save.coins,W/2,H/2+30);
+ x.fillText('Flight time '+Math.floor(flightTime/60)+'m '+Math.floor(flightTime%60)+'s',W/2,H/2+66);
+ x.fillStyle='#7ee2a0';x.font='bold 25px Georgia';
+ x.fillText('Press ENTER or click to fly again',W/2,H/2+140);}
+
+/* ---------- loop ---------- */
+plane={x:ISLANDS[0].strip,y:groundAt(ISLANDS[0].strip)-16,vx:0,vy:0,ang:0,throttle:0,fuel:100,cargo:0,hull:100,landed:true,prop:0};
+cam={x:0,y:0};wind=0;dayT=.3;score=0;flightTime=0;shake=0;msg='';msgT=0;particles=[];floaters=[];rings=[];crates=[];
+mission={idx:1,name:ISLANDS[1].name,x:ISLANDS[1].strip,pay:135};
+let last=performance.now();
+function frame(now){const dt=clamp((now-last)/1000,0,.05);last=now;
+ if(mode==='title'){dayT=(dayT+dt/300)%1;flightTime+=dt;
+   plane.x+=dt*120;plane.y=300+Math.sin(flightTime*1.3)*36;plane.ang=Math.sin(flightTime*1.3+1)*.12;plane.prop+=dt*40;
+   if(plane.x>WORLD-400)plane.x=300;cam.x=clamp(plane.x-W*.42,0,WORLD-W);}
+ step(dt);draw();requestAnimationFrame(frame);}
+/* test hook: lets local verification reach the debrief screen */
+window.__LN={state:()=>({mode,score,deliveries:save.deliveries,contract:mission&&mission.kind}),
+ forceDeliver:()=>{if(mode==='title')newFlight();plane.cargo=Math.max(2,mission.need);
+  mission.ringsGot=mission.ringsNeed;plane.x=mission.x;plane.y=groundAt(mission.x)-14;
+  plane.vy=10;plane.ang=0;plane.landed=true;mode='fly';land();return mode;}};
+if(location.hash==='#debrief')setTimeout(()=>window.__LN.forceDeliver(),400);
+requestAnimationFrame(frame);
+</script></body></html>
